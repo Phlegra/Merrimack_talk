@@ -1,0 +1,696 @@
+---
+title: "Merrimack Presentation"
+output: html_notebook
+---
+
+```{r}
+library(tidyverse) # Data manipulation
+library(magrittr) # Pipe operator
+library(TTR) # Technical analysis in R
+library(lubridate) # Cleaning and manipulating dates/datetime stamps
+library(broom) # Cleaner summaries and function mapping
+library(reshape2) # Pivot functions
+library(xts) # Extended time series methods
+library(zoo)
+library(quantmod) # Yahoo finance data
+library(PerformanceAnalytics)
+library(yfR) # Yahoo finance data
+```
+
+Basic candlestick plot for AAPL 
+
+```{r}
+end_date = as.Date("2025-10-10")
+getSymbols("AAPL", from = end_date - 180, to = end_date+1)
+
+# Display the first few rows to confirm data
+head(AAPL)
+
+# Create a candlestick chart
+chartSeries(AAPL,
+            type = "candlesticks",
+            theme = chartTheme("white"),
+            name = "Apple Inc. (AAPL)",
+           TA=c(addVo()))
+```
+
+Zoom in to one week to show detail
+OHLC 
+```{r}
+end_date = as.Date("2025-10-10")
+getSymbols("AAPL", from = end_date - 5, to = end_date+1)
+write.csv(AAPL, "AAPL5.csv", row.names = TRUE)
+head(AAPL)
+png("Apple5.png", width = 1000, height = 600, res = 120)
+chartSeries(AAPL,
+            type = "candlesticks",
+            theme = chartTheme("white"),
+            name = "Apple Inc. (AAPL)",
+            TA=c(addVo()))
+dev.off()
+```
+
+Add Moving Average Convergence Divergence (MACD) to Chart
+fast = 12, slow = 26, signal = 9, type = EMA (Exponential Moving Average)
+```{r}
+end_date = as.Date("2025-10-10")
+getSymbols("AAPL", from = end_date - 180, to = end_date+1)
+
+# Display the first few rows to confirm data
+head(AAPL)
+png("Apple180.png", width = 1000, height = 600, res = 120)
+# Create a candlestick chart
+chartSeries(AAPL,
+            type = "candlesticks",
+            theme = chartTheme("white"),
+            name = "Apple Inc. (AAPL)",
+           TA=c(addVo(),addMACD()))
+
+dev.off()
+```
+
+
+
+Paired MACD
+```{r}
+
+# ---- Parameters ----
+symbol  <- "AAPL"
+from    <- "2018-01-01"
+nFast   <- 12
+nSlow   <- 26
+nSig    <- 9
+
+# ---- Data ----
+getSymbols(symbol, from = from, adjust = TRUE)
+x   <- get(symbol)
+cl  <- Cl(x)
+op  <- Op(x)
+
+# ---- MACD (12/26/9 EMA by default) ----
+m      <- MACD(cl, nFast = nFast, nSlow = nSlow, nSig = nSig, maType = "EMA")
+macd   <- m[, "macd"]
+signal <- m[, "signal"]
+
+# ---- Crossovers (on close); we EXECUTE next bar's Open ----
+cross_up   <- Lag(macd) < Lag(signal) & macd > signal     # buy signal
+cross_down <- Lag(macd) > Lag(signal) & macd < signal     # sell signal
+
+# Bar indices with valid signals
+buys_idx  <- which(cross_up  == TRUE)
+sells_idx <- which(cross_down == TRUE)
+
+# ---- Pair buys with the NEXT sell after each buy ----
+pairs <- list()
+bi <- 1; si <- 1
+while (bi <= length(buys_idx) && si <= length(sells_idx)) {
+  b <- buys_idx[bi]
+  s <- sells_idx[si]
+  if (s > b) {                 # valid pair: sell AFTER buy
+    pairs[[length(pairs) + 1]] <- c(b, s)
+    bi <- bi + 1
+    si <- si + 1
+  } else {
+    si <- si + 1               # skip sells that occur before first unmatched buy
+  }
+}
+pairs_mat <- do.call(rbind, pairs)
+if (is.null(pairs_mat)) {
+  stop("No complete buy->sell pairs were found in this window.")
+}
+colnames(pairs_mat) <- c("buy_bar", "sell_bar")
+
+# ---- Execute at NEXT day's open (if available) ----
+# Entry at bar+1 open; exit at bar+1 open
+entry_bar <- pmin(pairs_mat[, "buy_bar"]  + 1, NROW(op))
+exit_bar  <- pmin(pairs_mat[, "sell_bar"] + 1, NROW(op))
+
+# Drop pairs that don’t have both next-bar opens (e.g., last bar)
+valid <- which(entry_bar <= NROW(op) & exit_bar <= NROW(op))
+entry_bar <- entry_bar[valid]
+exit_bar  <- exit_bar[valid]
+pairs_mat <- pairs_mat[valid, , drop = FALSE]
+
+# ---- Build trade blotter ----
+entry_date <- index(op)[entry_bar]
+exit_date  <- index(op)[exit_bar]
+entry_px   <- as.numeric(op[entry_bar])
+exit_px    <- as.numeric(op[exit_bar])
+
+ret_gross  <- (exit_px / entry_px) - 1
+ret_log    <- log(exit_px / entry_px)
+hold_days  <- as.numeric(exit_date - entry_date)
+
+trades <- data.frame(
+  Symbol      = symbol,
+  Entry_Date  = entry_date,
+  Entry_Price = round(entry_px, 4),
+  Exit_Date   = exit_date,
+  Exit_Price  = round(exit_px, 4),
+  Return_Gross= round(ret_gross, 5),
+  Return_Log  = round(ret_log, 5),
+  Hold_Days   = hold_days,
+  stringsAsFactors = FALSE
+)
+
+print(trades)
+
+# ---- Strategy equity (pairs-based) for reference ----
+# Build a position series: 1 between entry and exit (exclusive of exit bar’s next open)
+pos <- xts(rep(0, NROW(cl)), order.by = index(cl))
+for (k in seq_along(entry_bar)) {
+  # Position from entry_bar (next-day open) until the bar BEFORE exit_bar (next-day open)
+  pos[(entry_bar[k]):(exit_bar[k] - 1)] <- 1
+}
+# Use daily returns on Adjusted Close, apply lagged position (already aligned to opens approximately)
+rets <- dailyReturn(Ad(x))
+strat_rets <- Lag(pos) * rets
+strat_rets[is.na(strat_rets)] <- 0
+colnames(strat_rets) <- "MACD_Paired"
+
+# Compare to buy-and-hold
+bh <- rets; colnames(bh) <- "BuyHold"
+png("AppleMACD_returns.png", width = 1000, height = 600, res = 120)
+charts.PerformanceSummary(merge(bh, strat_rets),
+                         main = "MACD Paired Crossover (Buy on Up Cross, Sell on Down Cross)")
+#chart.CumReturns(merge(ret, strategy_ret),
+#                          main = "MACD Paired Crossover (Buy on Up Cross, Sell on Down Cross)")
+dev.off()
+# Basic stats
+print(table.AnnualizedReturns(merge(bh, strat_rets)))
+cat("Max Drawdown (B&H):", round(as.numeric(maxDrawdown(rets)), 4), "\n")
+cat("Max Drawdown (MACD):", round(as.numeric(maxDrawdown(strat_rets)), 4), "\n")
+```
+Paired RSI
+```{r}
+# ---- Parameters ----
+symbol <- "AAPL"
+from   <- "2018-01-01"
+nRSI   <- 14
+thLow  <- 30   # buy when RSI crosses up through 30
+thHigh <- 70   # sell when RSI crosses down through 70
+
+# ---- Data ----
+getSymbols(symbol, from = from, adjust = TRUE)
+px <- get(symbol)
+cl <- Cl(px)
+op <- Op(px)
+
+# ---- RSI & signals (computed on Close; acted on next bar's Open) ----
+rsi <- RSI(cl, n = nRSI)
+
+# cross up through 30 (buy), cross down through 70 (sell)
+buy_sig  <- Lag(rsi) < thLow  & rsi >= thLow
+sell_sig <- Lag(rsi) > thHigh & rsi <= thHigh
+
+buy_idx  <- which(buy_sig  == TRUE)
+sell_idx <- which(sell_sig == TRUE)
+
+# ---- Pair each BUY with the NEXT SELL after it ----
+pairs <- list(); bi <- 1; si <- 1
+while (bi <= length(buy_idx) && si <= length(sell_idx)) {
+  b <- buy_idx[bi]; s <- sell_idx[si]
+  if (s > b) { pairs[[length(pairs)+1]] <- c(b, s); bi <- bi + 1; si <- si + 1 }
+  else       { si <- si + 1 }
+}
+pairs_mat <- if (length(pairs)) do.call(rbind, pairs) else NULL
+if (is.null(pairs_mat)) stop("No complete buy->sell pairs found.")
+
+colnames(pairs_mat) <- c("buy_bar","sell_bar")
+
+# ---- Execute at NEXT day's open (drop incomplete pairs) ----
+entry_bar <- pmin(pairs_mat[, "buy_bar"]  + 1, NROW(op))
+exit_bar  <- pmin(pairs_mat[, "sell_bar"] + 1, NROW(op))
+keep <- which(entry_bar <= NROW(op) & exit_bar <= NROW(op))
+entry_bar <- entry_bar[keep]; exit_bar <- exit_bar[keep]; pairs_mat <- pairs_mat[keep,,drop=FALSE]
+
+# ---- Trade blotter ----
+entry_date <- index(op)[entry_bar]; exit_date <- index(op)[exit_bar]
+entry_px   <- as.numeric(op[entry_bar]);       exit_px  <- as.numeric(op[exit_bar])
+
+ret_gross <- (exit_px / entry_px) - 1
+ret_log   <- log(exit_px / entry_px)
+hold_days <- as.numeric(exit_date - entry_date)
+
+trades <- data.frame(
+  Symbol      = symbol,
+  Entry_Date  = entry_date,
+  Entry_Price = round(entry_px, 4),
+  Exit_Date   = exit_date,
+  Exit_Price  = round(exit_px, 4),
+  Return_Gross= round(ret_gross, 6),
+  Return_Log  = round(ret_log,   6),
+  Hold_Days   = hold_days,
+  stringsAsFactors = FALSE
+)
+print(trades)
+
+# ---- Strategy equity from paired trades ----
+pos <- xts(rep(0, NROW(cl)), order.by = index(cl))
+for (k in seq_along(entry_bar)) {
+  # long from entry bar (next-day open) through the bar before exit open
+  pos[entry_bar[k] : (exit_bar[k] - 1)] <- 1
+}
+
+rets_bh <- dailyReturn(Ad(px)); colnames(rets_bh) <- "BuyHold"
+rets_st <- Lag(pos) * rets_bh;  colnames(rets_st) <- "RSI_Paired"
+rets_st[is.na(rets_st)] <- 0
+png("AppleRSI_returns.png", width = 1000, height = 600, res = 120)
+charts.PerformanceSummary(merge(rets_bh, rets_st),
+  main = "AAPL: RSI(14) Paired Crossover (Buy ↑30, Sell ↓70)")
+dev.off()
+print(table.AnnualizedReturns(merge(rets_bh, rets_st)))
+cat("Max Drawdown (B&H):", round(as.numeric(maxDrawdown(rets)), 4), "\n")
+cat("Max Drawdown (RSI):", round(as.numeric(maxDrawdown(rets_st)), 4), "\n")
+
+```
+Pairs trading:
+```{r}
+
+# --- Data (Adjusted Close) ---
+symbols <- c("KO","PEP")
+getSymbols(symbols, from = "2015-01-01", adjust = TRUE)
+px <- na.omit(merge(Ad(KO), Ad(PEP)))
+colnames(px) <- c("KO","PEP")
+
+# --- Log prices & hedge ratio (static OLS on an initial in-sample window) ---
+logpx <- log(px)
+insample_end <- index(logpx)[floor(NROW(logpx) * 0.4)]  # first ~40% as training
+fit <- lm(KO ~ PEP, data = as.data.frame(window(logpx, end = insample_end)))
+beta <- as.numeric(coef(fit)["PEP"])
+beta
+
+# --- Spread, rolling mean/sd, z-score ---
+spread <- logpx$KO - beta * logpx$PEP
+lookback <- 60
+roll_mu <- rollapply(spread, lookback, mean, align = "right", fill = NA)
+roll_sd <- rollapply(spread, lookback, sd,   align = "right", fill = NA)
+z <- (spread - roll_mu) / roll_sd
+
+# --- Trading rules (mean reversion) ---
+# Enter when |z| > 2; exit when |z| < 0.5; positions held until exit.
+entry_th <- 2.0
+exit_th  <- 0.5
+
+# Signals on today's close; trade on NEXT day's close
+long_spread_sig  <- (Lag(z) < -entry_th) & (z >= -entry_th)  # cross below -2 (go long spread)
+short_spread_sig <- (Lag(z) >  entry_th) & (z <=  entry_th)  # cross above +2 (go short spread)
+exit_sig <- (Lag(abs(z)) > exit_th) & (abs(z) <= exit_th)    # cross back inside band
+
+# Build position state machine: spread long = +1 (long KO, short PEP*beta)
+# spread short = -1 (short KO, long PEP*beta); 0 when flat
+pos <- xts(rep(0, NROW(z)), order.by = index(z))
+for (i in 2:NROW(z)) {
+  pos[i] <- pos[i-1]
+  if (!is.na(long_spread_sig[i])  && long_spread_sig[i])  pos[i] <-  1
+  if (!is.na(short_spread_sig[i]) && short_spread_sig[i]) pos[i] <- -1
+  if (!is.na(exit_sig[i])         && exit_sig[i])         pos[i] <-  0
+}
+# Trade at next bar’s close
+pos_traded <- Lag(pos, 1)
+pos_traded[is.na(pos_traded)] <- 0
+
+# --- Dollar-neutral weights per leg (gross 1) ---
+# If pos = +1: long KO, short beta*PEP
+# If pos = -1: short KO, long beta*PEP
+scale <- 1 / (1 + abs(beta))
+w_KO  <-  scale * pos_traded
+w_PEP <- -scale * beta * pos_traded
+
+# --- Daily returns & strategy PnL (with basic transaction costs) ---
+rets <- na.omit(Return.calculate(px))  # close-to-close simple returns
+strat_ret_gross <- w_KO * rets$KO + w_PEP * rets$PEP
+
+# Transaction costs: cost per trade (per leg) when weights change
+# Assume 5 bps per leg (0.0005). Cost applied on notional change.
+cost_per_leg <- 0.0005
+dw_KO  <- abs(w_KO  - Lag(w_KO, 1));  dw_KO[is.na(dw_KO)] <- 0
+dw_PEP <- abs(w_PEP - Lag(w_PEP,1));  dw_PEP[is.na(dw_PEP)] <- 0
+tc <- cost_per_leg * (dw_KO + dw_PEP)
+
+strat_ret_net <- strat_ret_gross - tc
+colnames(strat_ret_net) <- "Pairs_KO_PEP"
+
+# --- Benchmarks & plots ---
+bh_KO  <- rets$KO;  colnames(bh_KO)  <- "KO_BH"
+bh_PEP <- rets$PEP; colnames(bh_PEP) <- "PEP_BH"
+png("KO_PEP_pairs_returns.png", width = 1000, height = 600, res = 120)
+charts.PerformanceSummary(merge(strat_ret_net, bh_KO, bh_PEP),
+  main = "Pairs Trading (KO vs PEP): Mean-Reverting Spread (z-score)")
+dev.off()
+
+print(table.AnnualizedReturns(merge(strat_ret_net, bh_KO, bh_PEP)))
+cat("Max Drawdown (Pairs):", round(as.numeric(maxDrawdown(strat_ret_net)), 4), "\n")
+
+# --- Quick diagnostics: how often are we in the market? ---
+cat("Pct days invested:",
+    round(100 * mean(abs(pos_traded) > 0, na.rm = TRUE), 2), "%\n")
+
+print(table.AnnualizedReturns(merge(strat_ret_net, bh_KO, bh_PEP)))
+
+# --- Optional: show last trades by z-score regime ---
+tail(cbind(spread, z, pos, pos_traded), 10)
+
+```
+
+
+```{r}
+
+# Download data
+getSymbols(c("AAPL", "MSFT"), src = "yahoo", from = "2020-01-01", to = Sys.Date())
+
+# Use adjusted close
+aapl <- Cl(AAPL)
+msft <- Cl(MSFT)
+
+# Merge and compute spread (residual from linear regression)
+spread <- aapl - lm(as.numeric(aapl) ~ as.numeric(msft))$fitted.values
+
+# Test for cointegration (should be stationary)
+adf.test(spread)
+
+# Normalize the spread (z-score)
+spread_z <- scale(spread)
+
+# Plot the z-score of the spread
+autoplot(as.zoo(spread_z)) +
+  labs(title = "Pairs Trading Example: AAPL vs MSFT (Z-Score Spread)",
+       x = "Date", y = "Z-Score") +
+  geom_hline(yintercept = 0, color = "black") +
+  geom_hline(yintercept = c(-2, 2), linetype = "dashed", color = "red") + 
+  geom_hline(yintercept = c(-0.5, 0.5), linetype = "dotted", color = "blue") + theme_classic()
+
+ggsave("AAPL_MSFT_pairs_spread_z.png", width = 8, height = 4.5)
+# Trading rule:
+# Go LONG AAPL / SHORT MSFT when z < -2
+# Go SHORT AAPL / LONG MSFT when z > 2
+# Close position when z crosses back toward 0
+
+```
+
+More complete version
+```{r}
+
+# --- Data (Adjusted Close) ---
+symbols <- c("AAPL","MSFT")
+getSymbols(symbols, from = "2020-01-01", adjust = TRUE)
+px <- na.omit(merge(Ad(AAPL), Ad(MSFT)))
+colnames(px) <- c("AAPL","MSFT")
+
+# --- Log prices & hedge ratio (static OLS on an initial in-sample window) ---
+logpx <- log(px)
+insample_end <- index(logpx)[floor(NROW(logpx) * 0.4)]  # first ~40% as training
+fit <- lm(AAPL ~ MSFT, data = as.data.frame(window(logpx, end = insample_end)))
+beta <- as.numeric(coef(fit)["MSFT"])
+beta
+
+# --- Spread, rolling mean/sd, z-score ---
+spread <- logpx$AAPL - beta * logpx$MSFT
+lookback <- 60
+roll_mu <- rollapply(spread, lookback, mean, align = "right", fill = NA)
+roll_sd <- rollapply(spread, lookback, sd,   align = "right", fill = NA)
+z <- (spread - roll_mu) / roll_sd
+
+# --- Trading rules (mean reversion) ---
+# Enter when |z| > 2; exit when |z| < 0.5; positions held until exit.
+entry_th <- 2.0
+exit_th  <- 0.5
+
+# Signals on today's close; trade on NEXT day's close
+long_spread_sig  <- (Lag(z) < -entry_th) & (z >= -entry_th)  # cross below -2 (go long spread)
+short_spread_sig <- (Lag(z) >  entry_th) & (z <=  entry_th)  # cross above +2 (go short spread)
+exit_sig <- (Lag(abs(z)) > exit_th) & (abs(z) <= exit_th)    # cross back inside band
+
+# Build position state machine: spread long = +1 (long KO, short PEP*beta)
+# spread short = -1 (short KO, long PEP*beta); 0 when flat
+pos <- xts(rep(0, NROW(z)), order.by = index(z))
+for (i in 2:NROW(z)) {
+  pos[i] <- pos[i-1]
+  if (!is.na(long_spread_sig[i])  && long_spread_sig[i])  pos[i] <-  1
+  if (!is.na(short_spread_sig[i]) && short_spread_sig[i]) pos[i] <- -1
+  if (!is.na(exit_sig[i])         && exit_sig[i])         pos[i] <-  0
+}
+# Trade at next bar’s close
+pos_traded <- Lag(pos, 1)
+pos_traded[is.na(pos_traded)] <- 0
+
+# --- Dollar-neutral weights per leg (gross 1) ---
+# If pos = +1: long KO, short beta*PEP
+# If pos = -1: short KO, long beta*PEP
+scale <- 1 / (1 + abs(beta))
+w_AAPL  <-  scale * pos_traded
+w_MSFT <- -scale * beta * pos_traded
+
+# --- Daily returns & strategy PnL (with basic transaction costs) ---
+rets <- na.omit(Return.calculate(px))  # close-to-close simple returns
+strat_ret_gross <- w_KO * rets$AAPL + w_PEP * rets$MSFT
+
+# Transaction costs: cost per trade (per leg) when weights change
+# Assume 5 bps per leg (0.0005). Cost applied on notional change.
+cost_per_leg <- 0.0005
+dw_AAPL  <- abs(w_AAPL  - Lag(w_AAPL, 1));  dw_AAPL[is.na(dw_AAPL)] <- 0
+dw_MSFT <- abs(w_MSFT - Lag(w_MSFT,1));  dw_MSFT[is.na(dw_MSFT)] <- 0
+tc <- cost_per_leg * (dw_AAPL + dw_MSFT)
+
+strat_ret_net <- strat_ret_gross - tc
+colnames(strat_ret_net) <- "Pairs_AAPL_MSFT"
+
+# --- Benchmarks & plots ---
+bh_AAPL  <- rets$AAPL;  colnames(bh_AAPL)  <- "AAPL_BH"
+bh_MSFT <- rets$MSFT; colnames(bh_MSFT) <- "MSFT_BH"
+png("AAPL_MSFT_pairs_returns.png", width = 1000, height = 600, res = 120)
+charts.PerformanceSummary(merge(strat_ret_net, bh_AAPL, bh_MSFT),
+  main = "Pairs Trading (AAPL vs MSFT): Mean-Reverting Spread (z-score)")
+dev.off()
+
+print(table.AnnualizedReturns(merge(strat_ret_net, bh_AAPL, bh_MSFT)))
+cat("Max Drawdown (Pairs):", round(as.numeric(maxDrawdown(strat_ret_net)), 4), "\n")
+
+# --- Quick diagnostics: how often are we in the market? ---
+cat("Pct days invested:",
+    round(100 * mean(abs(pos_traded) > 0, na.rm = TRUE), 2), "%\n")
+
+print(table.AnnualizedReturns(merge(strat_ret_net, bh_AAPL, bh_MSFT)))
+c(cat("Max Drawdown (Pairs_AAPL_MSFT):", round(as.numeric(maxDrawdown(strat_ret_net)), 4), "\n"),
+cat("Max Drawdown (AAPL_BH):", round(as.numeric(maxDrawdown(bh_AAPL)), 4), "\n"),
+cat("Max Drawdown (MSFT_BH):", round(as.numeric(maxDrawdown(bh_MSFT)), 4), "\n"))
+# --- Optional: show last trades by z-score regime ---
+tail(cbind(spread, z, pos, pos_traded), 10)
+
+```
+
+
+
+
+Tom DeMark's TDSequential
+```{r}
+# install.packages(c("yfR", "quantmod", "xts", "zoo", "dplyr", "PerformanceAnalytics", "ggplot2"))
+
+
+# ----------------------------
+# 1) Data
+# ----------------------------
+ticker <- "AAPL"
+first_date <- as.Date("2020-01-01")
+last_date  <- Sys.Date()
+
+px <- yf_get(tickers = ticker,
+             first_date = first_date,
+             last_date = last_date)
+
+# Use adjusted close for returns, but highs/lows for triggers
+px_xts <- xts(px[, c("price_adjusted","price_high","price_low","price_close")],
+              order.by = px$ref_date)
+colnames(px_xts) <- c("Adj","High","Low","Close")
+
+# ----------------------------
+# 2) Compute DeMark Setup counts (9 bars)
+#    BuySetup: Close[t] < Close[t-4]
+#    SellSetup: Close[t] > Close[t-4]
+# ----------------------------
+n <- NROW(px_xts)
+buySetup  <- sellSetup <- rep(0, n)
+
+for (i in 5:n) {
+  # Buy setup (downside exhaustion building)
+  if (as.numeric(px_xts$Close[i]) < as.numeric(px_xts$Close[i-4])) {
+    buySetup[i] <- buySetup[i-1] + 1
+    } else {
+    buySetup[i] <- 0
+   }
+  
+  # Sell setup (upside exhaustion building)
+  if (as.numeric(px_xts$Close[i]) > as.numeric(px_xts$Close[i-4])) {
+    sellSetup[i] <- sellSetup[i-1] + 1
+  } else {
+    sellSetup[i] <- 0
+  }
+}
+
+px_xts$BuySetup  <- buySetup
+px_xts$SellSetup <- sellSetup
+
+# Helper to get bar 8 and 9 indices when a setup completes at i (i is bar 9)
+bar8 <- function(i) i-1
+bar9 <- function(i) i
+
+# ----------------------------
+# 3) Build trades (no overlapping positions)
+#    Entry confirmation:
+#      Long after BuySetup==9 if next close > max(High[bar8], High[bar9])
+#      Short after SellSetup==9 if next close < min(Low[bar8], Low[bar9])
+#    Exit:
+#      Stop at extreme of 9-bar setup
+#      Or opposite confirmed setup
+#      Or time stop (e.g., 15 bars)
+# ----------------------------
+tc_per_side <- 0.001   # 10 bps each side
+time_stop   <- 15      # bars
+
+trades <- list()
+i <- 10
+while (i < (n-2)) {
+  # Attempt Long
+  if (px_xts$BuySetup[i] == 9) {
+    i8 <- bar8(i); i9 <- bar9(i)
+    if (i+1 <= n) {
+      confirm_long <- as.numeric(px_xts$Close[i+1]) > max(as.numeric(px_xts$High[i8]), as.numeric(px_xts$High[i9]))
+      if (confirm_long) {
+        entry_idx <- i+1
+        entry_date <- index(px_xts)[entry_idx]
+        entry_px   <- as.numeric(px_xts$Close[entry_idx])
+        stop_lvl   <- min(as.numeric(px_xts$Low[(i-8):i]))  # lowest low of the 9-bar setup
+
+        # Walk forward until exit
+        exit_idx <- NA
+        for (j in (entry_idx+1):min(n, entry_idx + time_stop)) {
+          # stop-loss
+          if (as.numeric(px_xts$Close[j]) < stop_lvl) { exit_idx <- j; break }
+          # opposite confirmed sell setup (potential reversal down)
+          if (px_xts$SellSetup[j] == 9 && j+1 <= n) {
+            confirm_short <- as.numeric(px_xts$Close[j+1]) < min(as.numeric(px_xts$Low[j-1]), as.numeric(px_xts$Low[j]))
+            if (confirm_short) { exit_idx <- j+1; break }
+          }
+        }
+        if (is.na(exit_idx)) exit_idx <- min(n, entry_idx + time_stop)
+
+        exit_date <- index(px_xts)[exit_idx]
+        exit_px   <- as.numeric(px_xts$Close[exit_idx])
+
+        # PnL with transaction costs (entry + exit)
+        gross_ret <- (exit_px / entry_px) - 1
+        net_ret   <- (1 + gross_ret) * (1 - tc_per_side) * (1 - tc_per_side) - 1
+
+        trades[[length(trades)+1]] <- data.frame(
+          Ticker=ticker, Direction="Long",
+          EntryDate=entry_date, EntryPx=entry_px,
+          ExitDate=exit_date,  ExitPx=exit_px,
+          GrossRet=gross_ret,  NetRet=net_ret,
+          BarsHeld = exit_idx - entry_idx
+        )
+        i <- exit_idx + 1
+        next
+      }
+    }
+  }
+
+  # Attempt Short
+  if (px_xts$SellSetup[i] == 9) {
+    i8 <- bar8(i); i9 <- bar9(i)
+    if (i+1 <= n) {
+      confirm_short <- as.numeric(px_xts$Close[i+1]) < min(as.numeric(px_xts$Low[i8]), as.numeric(px_xts$Low[i9]))
+      if (confirm_short) {
+        entry_idx <- i+1
+        entry_date <- index(px_xts)[entry_idx]
+        entry_px   <- as.numeric(px_xts$Close[entry_idx])
+        stop_lvl   <- max(as.numeric(px_xts$High[(i-8):i]))  # highest high of the 9-bar setup
+
+        # Walk forward until exit
+        exit_idx <- NA
+        for (j in (entry_idx+1):min(n, entry_idx + time_stop)) {
+          # stop-loss
+          if (as.numeric(px_xts$Close[j]) > stop_lvl) { exit_idx <- j; break }
+          # opposite confirmed buy setup
+          if (px_xts$BuySetup[j] == 9 && j+1 <= n) {
+            confirm_long <- as.numeric(px_xts$Close[j+1]) > max(as.numeric(px_xts$High[j-1]), as.numeric(px_xts$High[j]))
+            if (confirm_long) { exit_idx <- j+1; break }
+          }
+        }
+        if (is.na(exit_idx)) exit_idx <- min(n, entry_idx + time_stop)
+
+        exit_date <- index(px_xts)[exit_idx]
+        exit_px   <- as.numeric(px_xts$Close[exit_idx])
+
+        # Short return: price down is good
+        gross_ret <- (entry_px / exit_px) - 1
+        net_ret   <- (1 + gross_ret) * (1 - tc_per_side) * (1 - tc_per_side) - 1
+
+        trades[[length(trades)+1]] <- data.frame(
+          Ticker=ticker, Direction="Short",
+          EntryDate=entry_date, EntryPx=entry_px,
+          ExitDate=exit_date,  ExitPx=exit_px,
+          GrossRet=gross_ret,  NetRet=net_ret,
+          BarsHeld = exit_idx - entry_idx
+        )
+        i <- exit_idx + 1
+        next
+      }
+    }
+  }
+
+  i <- i + 1
+}
+
+trades_df <- if (length(trades)) dplyr::bind_rows(trades) else
+  data.frame(Ticker=character(), Direction=character(), EntryDate=as.Date(character()),
+             EntryPx=double(), ExitDate=as.Date(character()), ExitPx=double(),
+             GrossRet=double(), NetRet=double(), BarsHeld=integer())
+
+print(trades_df)
+
+# ----------------------------
+# 4) Equity curve (stepwise, trade-by-trade)
+# ----------------------------
+if (nrow(trades_df) > 0) {
+  trades_df <- trades_df %>% arrange(EntryDate)
+
+  # Build a daily return series with 0's except on exit dates where we realize trade P&L
+  dates <- index(px_xts)
+  ret_ts <- xts(rep(0, length(dates)), order.by = dates)
+
+  for (k in seq_len(nrow(trades_df))) {
+    ed <- trades_df$ExitDate[k]
+    if (ed %in% dates) {
+      ret_ts[ed] <- trades_df$NetRet[k]
+    } else {
+      # if exit date not a trading day, map to the next available date
+      next_idx <- which(dates > ed)
+      if (length(next_idx)) ret_ts[dates[next_idx[1]]] <- trades_df$NetRet[k]
+    }
+  }
+
+ charts.PerformanceSummary(ret_ts,
+  main = "TD Setup Strategy")
+   
+  # Cumulative equity (compounding)
+  chart.CumReturns(ret_ts, main = paste("TD Setup Strategy —", ticker),
+                   legend.loc = "topleft", wealth.index = TRUE, ylab = "Growth of $1")
+
+  cat("\nPerformance Summary (trade-level compounding):\n")
+  print(table.AnnualizedReturns(ret_ts))
+  cat("\nMax Drawdown:\n")
+  print(maxDrawdown(ret_ts))
+
+  cat("\nTrade Stats:\n")
+  print(trades_df %>%
+          summarize(Trades = dplyr::n(),
+                    WinRate = mean(NetRet > 0),
+                    AvgNetRet = mean(NetRet),
+                    MedianNetRet = median(NetRet),
+                    AvgBars = mean(BarsHeld)))
+} else {
+  message("No trades were generated with current parameters.")
+}
+
+```
+
